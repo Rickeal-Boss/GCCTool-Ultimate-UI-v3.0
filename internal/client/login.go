@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 
 	"golang.org/x/net/html"
 
@@ -445,111 +444,13 @@ func encryptWithRSA(pubKeyStr, password string) (string, error) {
 	return base64.StdEncoding.EncodeToString(encrypted), nil
 }
 
-// checkLoginStatus 访问选课首页，验证 Session 是否有效
-//
-// 判断逻辑说明：
-//
-//	验证路径选择 /xtgl/index_index.html（系统主页），而不是选课页面，原因：
-//	  1. 选课页面（/jwglxt/xsxk/...）路径因学校正方部署版本不同可能不存在（404）
-//	  2. 系统主页在所有正方 V9 部署中均固定存在
-//	  3. 未登录时访问主页会被 302 重定向回登录页，doGet 跟随重定向后得到登录页 HTML
-//
-//	判断规则：
-//	  1. 检测成功标志（广州商学院特有路径：index_initMenu.html, xsxk/等）
-//	  2. 同时满足多个登录页特征才认为是 Session 失效
-//	  3. 明确的 Session 过期提示
-//
-// 参考：广州商学院正方教务系统
-//   - 登录成功主页: https://jwxt.gcc.edu.cn/xtgl/index_initMenu.html
-//   - 自主选课页面: https://jwxt.gcc.edu.cn/xsxk/zzxkyzb_cxZzxkYzbIndex.html
-// Anti-Fix-Bug: 使用正确的首页 URL 参数
-// 参考：广州商学院正方教务系统登录成功后的主页
-// https://jwxt.gcc.edu.cn/xtgl/index_initMenu.html?jsdm=xs&_t=时间戳&echarts=1
-const pathLoginCheck = "/xtgl/index_initMenu.html"
+// checkLoginStatus 使用专用状态接口验证 Session。
+// 重定向到登录页表示失效；200 且空响应体表示有效；
+// 200 非空时保留登录页特征兜底，但不据此猜测为有效登录。
+const pathLoginCheck = "/xtgl/index_cxGxDlztxx.html"
 
 func (c *Client) checkLoginStatus() error {
-	// 使用与学生主页相同的参数格式
-	testURL := c.buildURL(pathLoginCheck) + "?jsdm=xs&_t=" + fmt.Sprintf("%d", time.Now().UnixMilli()) + "&echarts=1"
-	body, err := c.doGet(testURL)
-	if err != nil {
-		return fmt.Errorf("登录状态验证失败: %w", err)
-	}
-
-	// Anti-Fix-Bug: 更精确的 Session 失效检测
-	// 问题：简单的字符串匹配会误判（如错误页面包含登录链接）
-	// 解决：结合多个条件判断，并检测成功标志
-	// 参考：广州商学院正方教务系统
-	//   - 登录成功主页: https://jwxt.gcc.edu.cn/xtgl/index_initMenu.html
-	//   - 自主选课页面: https://jwxt.gcc.edu.cn/xsxk/zzxkyzb_cxZzxkYzbIndex.html
-
-	lowerBody := strings.ToLower(body)
-
-	// 成功标志1：URL 路径特征（广州商学院正方系统特有）
-	// index_initMenu.html 是登录成功后的主页
-	// xsxk/ 是选课系统路径
-	successPathIndicators := []string{
-		"index_initmenu",     // 主页菜单初始化
-		"xsxk",               // 选课系统路径
-		"zzxkyzb",            // 自主选课相关
-		"cxzyxk",             // 查询专业选课
-		"xtgl",               // 系统管理（已登录）
-	}
-
-	for _, indicator := range successPathIndicators {
-		if strings.Contains(lowerBody, indicator) {
-			return nil // Session 有效
-		}
-	}
-
-	// 成功标志2：页面内容特征（已登录用户才有）
-	successContentIndicators := []string{
-		"选课",             // 选课相关
-		"课程",             // 课程相关
-		"学期",             // 学期信息
-		"学年",             // 学年信息
-		"个人信息",         // 个人信息
-		"退出",             // 退出按钮/链接
-		"修改密码",         // 修改密码链接
-		"当前用户",         // 当前用户显示
-		"欢迎",             // 欢迎信息
-	}
-
-	// 如果包含成功标志，说明 Session 有效
-	for _, indicator := range successContentIndicators {
-		if strings.Contains(lowerBody, indicator) {
-			return nil // Session 有效
-		}
-	}
-
-	// 失败标志1：明确的登录页特征（不仅是包含字符串，而是完整的登录表单）
-	// 检查是否同时包含：login_slogin + 密码输入框 + 登录按钮
-	hasLoginPath := strings.Contains(lowerBody, "login_slogin")
-	hasPasswordField := strings.Contains(lowerBody, `type="password"`) || strings.Contains(lowerBody, `type='password'`)
-	hasLoginButton := strings.Contains(lowerBody, "登录") || strings.Contains(lowerBody, "login") || strings.Contains(lowerBody, "登入")
-
-	if hasLoginPath && hasPasswordField && hasLoginButton {
-		return fmt.Errorf("登录失败：被重定向到登录页，请检查账号或密码")
-	}
-
-	// 失败标志2：明确的 Session 失效提示
-	sessionExpiredKeywords := []string{
-		"请重新登录",
-		"您已超时",
-		"会话已过期",
-		"登录超时",
-		"未登录",
-		"请先登录",
-	}
-	for _, kw := range sessionExpiredKeywords {
-		if strings.Contains(lowerBody, strings.ToLower(kw)) {
-			return fmt.Errorf("登录失败：Session 已过期，请重新登录")
-		}
-	}
-
-	// 如果没有明确的失败标志，也没有成功标志，可能是系统返回了错误页面
-	// 这种情况下不认为是 Session 失效，而是系统问题
-	// 返回 nil 让上层处理（重试机制）
-	return nil
+	return c.checkSessionStatus(c.buildURL(pathLoginCheck))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

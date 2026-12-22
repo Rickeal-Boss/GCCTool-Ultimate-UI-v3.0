@@ -2,6 +2,7 @@ package robber
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -260,7 +261,7 @@ func (r *Robber) waitWithKeepalive(ctx context.Context, target time.Time) {
 	}
 }
 
-// doKeepalive 执行 Session 保活请求（访问系统首页）
+// doKeepalive 执行 Session 保活请求
 func (r *Robber) doKeepalive(ctx context.Context) {
 	select {
 	case <-ctx.Done():
@@ -268,13 +269,21 @@ func (r *Robber) doKeepalive(ctx context.Context) {
 	default:
 	}
 	r.logger.Info("🔑 Session 保活中...")
-	// 访问主页（轻量 GET，不提交任何数据）
-	if err := r.client.CheckSessionAlive(); err != nil {
-		r.logger.Warn(fmt.Sprintf("Session 保活失败: %v", err))
-		// 尝试重新登录
-		r.tryRelogin(ctx, 1)
-	} else {
+	// 访问状态接口（轻量 GET，不提交任何数据）
+	err := r.client.CheckSessionAlive()
+	if err == nil {
 		r.logger.Info("✓ Session 保活成功")
+		return
+	}
+
+	if !errors.Is(err, client.ErrSessionExpired) {
+		r.logger.Warn(fmt.Sprintf("Session 保活检查异常，不触发重新登录: %v", err))
+		return
+	}
+
+	r.logger.Warn(fmt.Sprintf("Session 已失效: %v", err))
+	if reloginErr := r.tryRelogin(ctx, 1); reloginErr != nil {
+		r.logger.Error(fmt.Sprintf("Session 失效后重新登录失败: %v", reloginErr))
 	}
 }
 

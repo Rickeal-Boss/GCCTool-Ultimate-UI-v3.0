@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,9 @@ import (
 
 	"github.com/Rickeal-Boss/GCCTool-Ultimate-UI-v3.0/internal/stealth"
 )
+
+// ErrSessionExpired indicates that the server explicitly reported an expired session.
+var ErrSessionExpired = errors.New("Session 已失效")
 
 // nodeURLMap 节点显示名 → 真实 Base URL 的映射表
 //
@@ -621,16 +625,133 @@ func (c *Client) doPostWithReferer(rawURL string, data map[string]string, refere
 
 // CheckSessionAlive 检查 Session 是否仍然有效（保活用）
 //
-// 访问系统首页，若返回登录页则 Session 已失效。
+// 访问专用状态接口，优先依据 HTTP 状态码判定。
 func (c *Client) CheckSessionAlive() error {
-	body, err := c.doGet(c.buildURL("/xtgl/index_index.html"))
+	return c.checkSessionStatus(c.buildURL(pathLoginCheck))
+}
+
+// checkSessionStatus 使用不跟随重定向的专用接口检查登录状态。
+func (c *Client) checkSessionStatus(rawURL string) error {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("登录状态验证失败：构造请求失败: %w", err)
 	}
-	if strings.Contains(body, "login_slogin") || strings.Contains(body, `type="password"`) {
-		return fmt.Errorf("Session 已过期")
+	stealth.InjectHeaders(req)
+	req.Header.Set("Accept", "*/*")
+
+	if err := c.circuitBreaker.Allow(); err != nil {
+		return fmt.Errorf("登录状态验证失败: %w", err)
 	}
-	return nil
+
+	startedAt := time.Now()
+	recordFailure := func(status int, level stealth.RiskLevel, requestErr error) error {
+		c.circuitBreaker.RecordFailure()
+		stealth.Global.Record(stealth.RequestRecord{
+			Timestamp:  time.Now(),
+			URL:        rawURL,
+			Method:     http.MethodGet,
+			StatusCode: status,
+			Latency:    time.Since(startedAt),
+			RiskLevel:  level,
+			Error:      requestErr.Error(),
+			UA:         req.Header.Get("User-Agent"),
+		})
+		return requestErr
+	}
+
+	probeClient := *c.httpClient
+	probeClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := probeClient.Do(req)
+	if err != nil {
+		return recordFailure(0, stealth.RiskNone, fmt.Errorf("登录状态验证失败：请求失败: %w", err))
+	}
+	defer resp.Body.Close()
+
+	body, err := readResponseBody(resp)
+	if err != nil {
+		return recordFailure(resp.StatusCode, stealth.RiskNone, fmt.Errorf("登录状态验证失败：读取响应失败: %w", err))
+	}
+	bodyText := string(body)
+
+	signal := stealth.DetectRisk(resp.StatusCode, bodyText, false)
+	switch {
+	case signal.ShouldStop():
+		return recordFailure(resp.StatusCode, signal.Level,
+			fmt.Errorf("[风控-停止] %s (触发词: %s)", signal.Message, signal.Keyword))
+	case signal.ShouldBackoff():
+		return recordFailure(resp.StatusCode, signal.Level,
+			fmt.Errorf("[风控-限流] %s (触发词: %s)", signal.Message, signal.Keyword))
+	case signal.ShouldReLogin():
+		return recordFailure(resp.StatusCode, signal.Level,
+			fmt.Errorf("%w: [风控-会话] %s (触发词: %s)", ErrSessionExpired, signal.Message, signal.Keyword))
+	}
+
+	switch {
+	case isRedirectStatus(resp.StatusCode) && isLoginRedirect(resp):
+		return recordFailure(resp.StatusCode, stealth.RiskSessionExpired,
+			fmt.Errorf("%w: [风控-会话] HTTP %d 重定向到登录页", ErrSessionExpired, resp.StatusCode))
+	case resp.StatusCode == http.StatusOK && strings.TrimSpace(bodyText) == "":
+		c.circuitBreaker.RecordSuccess()
+		c.backoffStrategy.Reset()
+		stealth.Global.Record(stealth.RequestRecord{
+			Timestamp:  time.Now(),
+			URL:        rawURL,
+			Method:     http.MethodGet,
+			StatusCode: resp.StatusCode,
+			Latency:    time.Since(startedAt),
+			RiskLevel:  stealth.RiskNone,
+			UA:         req.Header.Get("User-Agent"),
+		})
+		return nil
+	case resp.StatusCode == http.StatusOK:
+		if hasLoginPageIndicators(bodyText) {
+			return recordFailure(resp.StatusCode, stealth.RiskSessionExpired,
+				fmt.Errorf("%w: [风控-会话] HTTP 200 响应包含登录页特征", ErrSessionExpired))
+		}
+		return recordFailure(resp.StatusCode, stealth.RiskNone,
+			fmt.Errorf("登录状态验证异常：HTTP 200 响应体非空"))
+	default:
+		return recordFailure(resp.StatusCode, stealth.RiskNone,
+			fmt.Errorf("登录状态验证失败：HTTP %d: %s", resp.StatusCode, rawURL))
+	}
+}
+
+func isRedirectStatus(status int) bool {
+	switch status {
+	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
+		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
+		return true
+	default:
+		return false
+	}
+}
+
+func isLoginRedirect(resp *http.Response) bool {
+	location, err := resp.Location()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(location.Path), "login_slogin")
+}
+
+func hasLoginPageIndicators(body string) bool {
+	lowerBody := strings.ToLower(body)
+	hasLoginPath := strings.Contains(lowerBody, "login_slogin")
+	hasPasswordField := strings.Contains(lowerBody, `type="password"`) ||
+		strings.Contains(lowerBody, `type='password'`)
+	hasLoginButton := strings.Contains(lowerBody, "登录") ||
+		strings.Contains(lowerBody, "login") ||
+		strings.Contains(lowerBody, "登入")
+
+	return (hasLoginPath && hasPasswordField && hasLoginButton) ||
+		strings.Contains(lowerBody, "请重新登录") ||
+		strings.Contains(lowerBody, "您已超时") ||
+		strings.Contains(lowerBody, "会话已过期") ||
+		strings.Contains(lowerBody, "登录超时") ||
+		strings.Contains(lowerBody, "未登录") ||
+		strings.Contains(lowerBody, "请先登录")
 }
 
 // DelayProfile 返回当前延迟档位（供 robber 读取）
